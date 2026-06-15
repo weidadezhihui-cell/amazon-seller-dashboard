@@ -17,9 +17,7 @@ function renderFinancials(data){
     return (t==='Service Fee'&&d.includes('coupon'))||(t===''&&d.includes('deal'));
   }).reduce((s,r)=>s+(Number(r.total)||0),0);
   const totFBAInbound=data.filter(r=>(r.description||'').toLowerCase().includes('fba inbound placement')).reduce((s,r)=>s+(Number(r.total)||0),0);
-  // Cash-flow net: Transfer totals only, sign flipped for display (narrow SKU/State filters may yield $0).
-  const transferSum=data.filter(r=>r.type==='Transfer').reduce((s,r)=>s+(Number(r.total)||0),0);
-  const totNet=-transferSum;
+  const totNet=sumNetPayout(data);
   // Others: residual that makes (bridge + others) == net payout exactly.
   const bridgeSum=grossSales+wfRefund-totSellFees-totFBA-totAdv-totFBAStorage+totDeals+totFBAInbound;
   const totOthers=totNet-bridgeSum;
