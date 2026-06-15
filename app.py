@@ -558,32 +558,33 @@ def _build_dashboard_html() -> str:
     resize_script = """
 <script>
 (function(){
-  function syncHeight(){
-    var h = document.documentElement.scrollHeight || document.body.scrollHeight;
-    // Try direct frameElement access (same-origin Streamlit iframe)
-    try {
+  function syncFrameHeight(){
+    var header=document.querySelector('.brand-header');
+    var dash=document.querySelector('.dash');
+    var h=(header?header.offsetHeight:0)+(dash?dash.offsetHeight:0)+24;
+    try{
       if(window.frameElement){
-        window.frameElement.style.height = h + 'px';
+        window.frameElement.style.height=h+'px';
         return;
       }
-    } catch(e){}
-    // Fallback: postMessage to parent
-    try { window.parent.postMessage({type:'streamlit:setFrameHeight', height:h}, '*'); } catch(e){}
+    }catch(e){}
+    try{window.parent.postMessage({type:'streamlit:setFrameHeight',height:h},'*');}catch(e){}
   }
-  // Fire on content changes
+  window.syncFrameHeight=syncFrameHeight;
   if(window.ResizeObserver){
-    new ResizeObserver(syncHeight).observe(document.body);
+    var dash=document.querySelector('.dash');
+    if(dash) new ResizeObserver(syncFrameHeight).observe(dash);
+    var header=document.querySelector('.brand-header');
+    if(header) new ResizeObserver(syncFrameHeight).observe(header);
   }
-  // Also fire on tab switch / filter change by patching updateAll
-  var _origUpdateAll = window.updateAll;
-  document.addEventListener('DOMContentLoaded', function(){
-    if(typeof updateAll === 'function'){
-      var orig = updateAll;
-      window.updateAll = function(){ orig.apply(this,arguments); setTimeout(syncHeight,300); };
+  document.addEventListener('DOMContentLoaded',function(){
+    if(typeof updateAll==='function'){
+      var orig=updateAll;
+      window.updateAll=function(){orig.apply(this,arguments);setTimeout(syncFrameHeight,300);};
     }
-    setTimeout(syncHeight, 500);
+    setTimeout(syncFrameHeight,500);
   });
-  window.addEventListener('load', function(){ setTimeout(syncHeight, 400); });
+  window.addEventListener('load',function(){setTimeout(syncFrameHeight,400);});
 })();
 </script>
 """

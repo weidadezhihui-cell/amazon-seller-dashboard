@@ -16,30 +16,87 @@ const STATE_NAME_TO_ABBR={
 };
 
 let _geoMap=null;  // store active Leaflet instance so we can destroy it on re-render
+let _geoLayer=null;
+const _geoStateLayers={};
+let _geoHighlightedAbbr=null;
+
+// Gross sales color scale: light green (#D9F0EC) → dark green (#0A5C4A)
+const GEO_GRADIENT_CSS='linear-gradient(to right,#D9F0EC,#0A5C4A)';
+
+function geoChoroplethColor(sales,maxSales){
+  if(sales<=0) return '#dff0ed';
+  const t=Math.sqrt(sales/maxSales);
+  const r=Math.round(217*(1-t)+10*t);
+  const g=Math.round(240*(1-t)+92*t);
+  const b=Math.round(236*(1-t)+74*t);
+  return `rgb(${r},${g},${b})`;
+}
+
+function clearGeoStateHighlight(){
+  if(!_geoHighlightedAbbr||!_geoLayer) return;
+  const layer=_geoStateLayers[_geoHighlightedAbbr];
+  if(layer){
+    _geoLayer.resetStyle(layer);
+    try{layer.closeTooltip();}catch(e){}
+  }
+  _geoHighlightedAbbr=null;
+}
+
+function highlightGeoState(abbr){
+  if(!abbr||!_geoLayer) return;
+  if(_geoHighlightedAbbr===abbr) return;
+  clearGeoStateHighlight();
+  const layer=_geoStateLayers[abbr];
+  if(!layer) return;
+  _geoHighlightedAbbr=abbr;
+  layer.setStyle({weight:3,color:'#0A5C4A',fillOpacity:0.96});
+  layer.bringToFront();
+  try{layer.openTooltip();}catch(e){}
+}
 
 function renderGeo(data){
   const bySt={};
-  data.filter(r=>r.type==='Order'&&r.state&&/^[A-Z]{2}$/.test(r.state)).forEach(r=>{
-    if(!bySt[r.state]) bySt[r.state]={state:r.state,orders:0,sales:0,net:0,units:0};
-    bySt[r.state].orders++;bySt[r.state].sales+=r.productSales;bySt[r.state].net+=r.total;bySt[r.state].units+=r.qty;
+  data.filter(r=>(r.sku||'').trim()&&r.state&&/^[A-Z]{2}$/.test(r.state)).forEach(r=>{
+    const st=r.state;
+    if(!bySt[st]) bySt[st]={state:st,grossSales:0,refunds:0,net:0,grossUnits:0,refundQty:0};
+    bySt[st].net+=Number(r.total)||0;
+    if(r.type==='Order'){
+      bySt[st].grossSales+=Number(r.productSales)||0;
+      bySt[st].grossUnits+=Number(r.qty)||0;
+    }
+    if(r.type==='Refund'){
+      bySt[st].refundQty+=Number(r.qty)||0;
+      bySt[st].refunds+=Number(r.productSales)||0;
+    }
   });
-  const sorted=Object.values(bySt).sort((a,b)=>b.sales-a.sales).slice(0,25);
-  const totStates=Object.keys(bySt).length,topSt=sorted[0]||{state:'—',sales:0};
+  const sorted=Object.values(bySt).map(s=>{
+    s.unitsReturned=-Math.abs(s.refundQty);
+    s.netUnits=s.grossUnits+s.unitsReturned;
+    s.netSales=s.grossSales+s.refunds;
+    s.sales=s.grossSales;
+    return s;
+  }).sort((a,b)=>b.grossSales-a.grossSales).slice(0,25);
+  const totStates=Object.keys(bySt).length,topSt=sorted[0]||{state:'—',grossSales:0};
+
+  // Color scale shared by map and bar chart
+  const salesVals=Object.values(bySt).map(s=>Math.max(0,s.sales));
+  const maxSales=Math.max(...salesVals,1);
+  const barColors=sorted.map(s=>geoChoroplethColor(Math.max(0,s.sales),maxSales));
 
   const p=document.getElementById('p3');
   p.innerHTML=`
     <div class="kpi-grid" id="geoKPI"></div>
     <div class="sec">Product sales by state — hover for details</div>
     <div id="usaMap"></div>
-    <div class="sec" style="margin-top:18px">Top states by product sales</div>
+    <div class="sec" style="margin-top:18px">Top states by gross sales</div>
     <div class="leg" id="geoLeg"></div>
     <div class="chart-wrap" style="height:${Math.max(560,sorted.length*52+180)}px"><canvas id="geoC"></canvas></div>
     <div class="sec" style="margin-top:14px">State detail</div>
-    <div class="tbl-wrap"><table id="geoT"><thead><tr><th>State</th><th>Orders</th><th>Units</th><th>Product sales</th><th>Net payout</th><th>Margin %</th></tr></thead><tbody></tbody></table></div>`;
+    <div class="tbl-wrap"><table id="geoT"><thead><tr><th>State</th><th>Gross units sold</th><th>Units returned</th><th style="font-weight:600">Net units sold</th><th>Gross sales</th><th>Refunds</th><th style="font-weight:600">Net sales</th><th style="font-weight:600">Net payout</th><th style="font-weight:600">Net margin (%)</th></tr></thead><tbody></tbody></table></div>`;
 
   document.getElementById('geoKPI').innerHTML=`
     <div class="kpi"><div class="label">States reached</div><div class="value">${totStates}</div></div>
-    <div class="kpi"><div class="label">Top state</div><div class="value">${topSt.state}</div><div class="sub">${fmt(topSt.sales)} in sales</div></div>`;
+    <div class="kpi"><div class="label">Top state</div><div class="value">${topSt.state}</div><div class="sub">${fmt(topSt.grossSales)} in gross sales</div></div>`;
 
   // ── Leaflet choropleth ──────────────────────────────────────────────────
   setTimeout(()=>{
@@ -51,6 +108,9 @@ function renderGeo(data){
 
     // Destroy any previous map instance (prevents "already initialised" error)
     if(_geoMap){try{_geoMap.remove();}catch(e){} _geoMap=null;}
+    _geoLayer=null;
+    _geoHighlightedAbbr=null;
+    Object.keys(_geoStateLayers).forEach(k=>delete _geoStateLayers[k]);
 
     const map=L.map('usaMap',{
       zoomControl:true,
@@ -65,18 +125,8 @@ function renderGeo(data){
       subdomains:'abcd',maxZoom:12
     }).addTo(map);
 
-    // Teal color scale (light → dark) based on product sales
-    const netVals=Object.values(bySt).map(s=>Math.max(0,s.sales));
-    const maxNet=Math.max(...netVals,1);
-    function choroplethColor(net){
-      if(net<=0) return '#dff0ed';
-      const t=Math.sqrt(net/maxNet);          // sqrt stretches lower values visually
-      // #D9F0EC (light teal) → #0A5C4A (deep teal)
-      const r=Math.round(217*(1-t)+10*t);
-      const g=Math.round(240*(1-t)+92*t);
-      const b=Math.round(236*(1-t)+74*t);
-      return `rgb(${r},${g},${b})`;
-    }
+    // Color scale based on gross sales
+    function choroplethColor(net){return geoChoroplethColor(net,maxSales);}
 
     // Fetch US states GeoJSON (PublicaMundi — well-maintained, no auth needed)
     fetch('https://raw.githubusercontent.com/PublicaMundi/MappingAPI/master/data/geojson/us-states.json')
@@ -95,24 +145,27 @@ function renderGeo(data){
           },
           onEachFeature(feature,layer){
             const abbr=STATE_NAME_TO_ABBR[feature.properties.name]||'';
+            if(abbr) _geoStateLayers[abbr]=layer;
             const st=bySt[abbr];
             const tip=st
               ?`<b>${feature.properties.name} (${abbr})</b><br>`+
-                `Product sales: <b style="color:#0A5C4A">${fmt(st.sales)}</b><br>`+
-                `Net payout:&nbsp;&nbsp;${fmt(st.net)}<br>`+
-                `Orders: ${st.orders} &nbsp;·&nbsp; Units: ${st.units}<br>`+
-                `Margin: ${st.sales>0?fmtp(st.net/st.sales*100):'—'}`
+                `Gross sales: <b style="color:#0A5C4A">${fmt(st.grossSales)}</b><br>`+
+                `Net sales: ${fmt(st.netSales)}<br>`+
+                `Net payout: ${fmt(st.net)}<br>`+
+                `Net margin: ${st.netSales>0?fmtp(st.net/st.netSales*100):'—'}`
               :`<b>${feature.properties.name}</b><br><span style="color:#999">No orders in selected period</span>`;
             layer.bindTooltip(tip,{sticky:true,opacity:0.97,className:'geo-tip'});
             layer.on({
               mouseover(e){
-                e.target.setStyle({weight:2,color:'#555',fillOpacity:0.96});
+                clearGeoStateHighlight();
+                e.target.setStyle({weight:3,color:'#0A5C4A',fillOpacity:0.96});
                 e.target.bringToFront();
               },
               mouseout(e){geoLayer.resetStyle(e.target);}
             });
           }
         }).addTo(map);
+        _geoLayer=geoLayer;
       })
       .catch(()=>{
         const m=document.getElementById('usaMap');
@@ -125,7 +178,7 @@ function renderGeo(data){
       const d=L.DomUtil.create('div','geo-legend');
       d.innerHTML=
         `<div style="font-size:12px;font-weight:600;margin-bottom:5px;color:#333">Product Sales</div>`+
-        `<div style="width:120px;height:10px;border-radius:3px;background:linear-gradient(to right,#D9F0EC,#0A5C4A)"></div>`+
+        `<div style="width:120px;height:10px;border-radius:3px;background:${GEO_GRADIENT_CSS}"></div>`+
         `<div style="display:flex;justify-content:space-between;font-size:10px;color:#666;margin-top:2px"><span>Low</span><span>High</span></div>`;
       return d;
     };
@@ -135,19 +188,20 @@ function renderGeo(data){
     setTimeout(()=>map.invalidateSize(),120);
   },80);
 
-  // Bar chart (unchanged)
-  document.getElementById('geoLeg').innerHTML=`<span style="display:flex;align-items:center;gap:3px"><span class="ld" style="background:#B5D4F4"></span>Product sales</span><span style="display:flex;align-items:center;gap:3px"><span class="ld" style="background:#1D9E75"></span>Net payout</span>`;
+  document.getElementById('geoLeg').innerHTML=`<span style="display:flex;align-items:center;gap:6px"><span style="display:inline-block;width:80px;height:10px;border-radius:3px;background:${GEO_GRADIENT_CSS}"></span>Gross sales</span>`;
   destroyChart('geo');
   setTimeout(()=>{
     const geoEl=document.getElementById('geoC');
     if(!geoEl) return;
+    geoEl.onmouseleave=()=>clearGeoStateHighlight();
     charts.geo=new Chart(geoEl,{type:'bar',data:{labels:sorted.map(s=>s.state),datasets:[
-      {label:'Sales',data:sorted.map(s=>Math.round(s.sales)),backgroundColor:'#B5D4F4',borderRadius:2},
-      {label:'Net',data:sorted.map(s=>Math.round(s.net)),backgroundColor:'#1D9E75',borderRadius:2}
-    ]},options:{responsive:true,maintainAspectRatio:false,indexAxis:'y',plugins:{legend:{display:false},tooltip:{bodyFont:{size:DS.fsTooltip},titleFont:{size:DS.fsTooltip,weight:'600'}}},
-      scales:{x:{ticks:{callback:v=>'$'+v.toLocaleString(),font:{size:DS.fsAxis}}},y:{ticks:{font:{size:DS.fsAxis},autoSkip:false}}}}});
+      {label:'Gross sales',data:sorted.map(s=>Math.round(s.grossSales)),backgroundColor:barColors,borderRadius:2}
+    ]},options:{responsive:true,maintainAspectRatio:false,indexAxis:'y',onHover(ev,els){
+      if(els.length>0) highlightGeoState(sorted[els[0].index].state);
+      else clearGeoStateHighlight();
+    },plugins:{legend:{display:false},tooltip:{bodyFont:{size:DS.fsTooltip},titleFont:{size:DS.fsTooltip,weight:'600'},callbacks:{label:c=>' '+fmt(c.raw)}}},scales:{x:{ticks:{callback:v=>'$'+v.toLocaleString(),font:{size:DS.fsAxis}}},y:{ticks:{font:{size:DS.fsAxis},autoSkip:false}}}}});
   },80);
-  document.querySelector('#geoT tbody').innerHTML=sorted.map(s=>`<tr><td style="font-weight:500">${s.state}</td><td>${s.orders}</td><td>${s.units}</td><td>${fmt(s.sales)}</td><td style="color:${s.net>=0?'#0F6E56':'#993C1D'}">${fmt(s.net)}</td><td>${s.sales>0?fmtp(s.net/s.sales*100):'—'}</td></tr>`).join('');
+  document.querySelector('#geoT tbody').innerHTML=sorted.map(s=>`<tr><td style="font-weight:500">${s.state}</td><td>${fmtu(s.grossUnits)}</td><td style="color:${s.unitsReturned<0?'#993C1D':'#0F6E56'}">${s.unitsReturned<0?'-'+fmtu(Math.abs(s.unitsReturned)):fmtu(s.unitsReturned)}</td><td style="font-weight:600">${fmtu(s.netUnits)}</td><td>${fmt(s.grossSales)}</td><td style="color:${s.refunds<0?'#993C1D':'#0F6E56'}">${fmtd(s.refunds)}</td><td style="font-weight:600">${fmt(s.netSales)}</td><td style="font-weight:600;color:${s.net>=0?'#0F6E56':'#993C1D'}">${fmt(s.net)}</td><td style="font-weight:600">${s.netSales>0?fmtp(s.net/s.netSales*100):'—'}</td></tr>`).join('');
 }
 
 // ── RAW DATA ─────────────────────────────────────────────────────────────────
@@ -180,8 +234,12 @@ function renderRaw(data){
 function switchTab(i){
   document.querySelectorAll('.tab').forEach((t,j)=>t.classList.toggle('active',j===i));
   document.querySelectorAll('.panel').forEach((p,j)=>p.classList.toggle('active',j===i));
-  // Re-render geo map when tab becomes visible so canvas sizes correctly
   if(i===3){const d=filtered();renderGeo(d);}
+  if(typeof syncFrameHeight==='function'){
+    syncFrameHeight();
+    setTimeout(syncFrameHeight,120);
+    setTimeout(syncFrameHeight,450);
+  }
 }
 
 document.getElementById('fYear').addEventListener('change',e=>{selYear=e.target.value;updateAll();});
